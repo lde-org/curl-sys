@@ -71,11 +71,14 @@ end)
 
 test.it("request calls progress callback", function()
 	local called = 0
+	---@type (fun(dltotal: any, dlnow: any, ultotal: any, ulnow: any): boolean|number|nil)
+	local progress = function(dltotal, dlnow, ultotal, ulnow)
+		called = called + 1
+		return nil
+	end
 	local res, err = curl.request({
 		url = "https://httpbin.org/get",
-		progress = function(dltotal, dlnow, ultotal, ulnow)
-			called = called + 1
-		end,
+		progress = progress,
 	})
 	test.falsy(err)
 	test.equal(res.status, 200)
@@ -99,11 +102,12 @@ end)
 test.it("download calls progress callback", function()
 	local path = os.tmpname()
 	local called = 0
-	local ok, err = curl.download("https://httpbin.org/get", path, {
-		progress = function(dltotal, dlnow, ultotal, ulnow)
-			called = called + 1
-		end,
-	})
+	---@type (fun(dltotal: any, dlnow: any, ultotal: any, ulnow: any): boolean|number|nil)
+	local progress = function(dltotal, dlnow, ultotal, ulnow)
+		called = called + 1
+		return nil
+	end
+	local ok, err = curl.download("https://httpbin.org/get", path, { progress = progress })
 	os.remove(path)
 	test.falsy(err)
 	test.truthy(ok)
@@ -134,7 +138,7 @@ test.it("download honors opts.timeout instead of hanging", function()
 	os.remove(path)
 	test.falsy(ok)
 	test.truthy(err)
-	test.truthy(err:find("Timeout", 1, true), "expected a timeout error, got: " .. tostring(err))
+	test.truthy(err:find("Timeout"), "expected a timeout error, got: " .. tostring(err))
 end)
 
 -- ── Batch (multi) transfers ────────────────────────────────────────────────
@@ -154,7 +158,7 @@ test.it("batch runs parallel GETs and preserves add order", function()
 	for _, r in ipairs(results) do
 		test.equal(r.ok, true)
 		test.equal(r.status, 200)
-		test.truthy(r.body:find("url"))
+		test.truthy(assert(r.body):find("url"))
 		test.truthy(r.effectiveUrl)
 		test.truthy(r.totalTime > 0)
 	end
@@ -172,7 +176,7 @@ test.it("batch POST sends body and returns 200", function()
 
 	test.equal(results[1].ok, true)
 	test.equal(results[1].status, 200)
-	test.truthy(results[1].body:find("hello"))
+	test.truthy(assert(results[1].body):find("hello"))
 end)
 
 test.it("batch request with custom method works", function()
@@ -245,7 +249,7 @@ test.it("batch add with unwritable path reports error", function()
 	b:close()
 
 	test.equal(results[1].ok, false)
-	test.truthy(results[1].err:find("fopen"))
+	test.truthy(assert(results[1].err):find("fopen"))
 end)
 
 test.it("batch progress callback reports done/total", function()

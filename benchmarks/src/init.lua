@@ -10,6 +10,7 @@ if ffi.os == "Windows" then
 	local freq = ffi.new("LARGE_INTEGER")
 	ffi.C.QueryPerformanceFrequency(freq)
 	local f = tonumber(freq.val)
+	---@return number
 	function now()
 		local t = ffi.new("LARGE_INTEGER")
 		ffi.C.QueryPerformanceCounter(t)
@@ -20,6 +21,7 @@ else
 		typedef struct { long tv_sec; long tv_nsec; } timespec;
 		int clock_gettime(int clk_id, timespec *tp);
 	]]
+	---@return number
 	function now()
 		local t = ffi.new("timespec")
 		ffi.C.clock_gettime(1, t)
@@ -29,6 +31,7 @@ end
 
 ---@param label string
 ---@param fn fun()
+---@param iterations number?
 local function bench(label, fn, iterations)
 	iterations = iterations or 10
 	-- warmup
