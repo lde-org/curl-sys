@@ -47,7 +47,6 @@ ffi.cdef [[
 local here = debug.getinfo(1, "S").source:sub(2):match("(.*[/\\])") or ""
 local libname = jit.os == "Windows" and "curl.dll" or (jit.os == "OSX" and "libcurl.dylib" or "libcurl.so")
 local lib = ffi.load(here .. libname)
-local isAndroid = os.getenv("ANDROID_ROOT") ~= nil
 
 lib.curl_global_init(3) -- CURL_GLOBAL_ALL
 
@@ -68,44 +67,124 @@ local OPT = {
 	SSL_VERIFYPEER   = 64,
 	SSL_VERIFYHOST   = 81,
 	CAINFO           = 10065,
+	CAPATH           = 10097,
 	CAINFO_BLOB      = 40309,
 	NOPROGRESS       = 43,
 	XFERINFOFUNCTION = 20219
 }
 
--- on non-Windows, point curl at a CA bundle (bundled cacert.pem next to the lib, or system fallback)
-local defaultCainfo
-local defaultCainfoBlob
+-- The CA source is chosen here, at runtime, and never left to libcurl's compiled-in default.
+-- CMake only auto-detects a bundle when it does not think it is cross-compiling; a cross build it
+-- fails to recognize (no toolchain file, just a --target compiler) picks up the build machine's
+-- /etc/ssl path, which does not exist on a phone, and every HTTPS transfer then fails with
+-- CURLE_SSL_CACERT_BADFILE (77) -- "problem with the SSL CA cert (path? access rights?)".
+-- `build.lua` also passes -DCURL_CA_BUNDLE=none/-DCURL_CA_PATH=none, but older or third-party
+-- builds may still carry a path, so `applyCa` clears both before setting the real source.
+
+--- @param path string
+--- @return boolean
+local function isFile(path)
+	local file = io.open(path, "rb")
+	if file == nil then return false end
+	local readable = file:read(1) ~= nil
+	file:close()
+	return readable
+end
+
+--- @param path string
+--- @return boolean
+local function isDir(path)
+	local file = io.open(path, "rb")
+	if file == nil then return false end
+	file:close()
+	return true
+end
+
+local ANDROID_CA_DIRS = { "/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts" }
+local CA_FILE_CANDIDATES = {
+	"/etc/ssl/certs/ca-certificates.crt",
+	"/etc/pki/tls/certs/ca-bundle.crt",
+	"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+	"/usr/local/share/certs/ca-root-nss.crt",
+	"/etc/ssl/ca-bundle.pem",
+	"/etc/ssl/cert.pem",
+}
+
+local isAndroid = rawget(_G, "LDE_ANDROID_APP") ~= nil or os.getenv("ANDROID_ROOT") ~= nil
+	or isDir(ANDROID_CA_DIRS[1]) or isDir(ANDROID_CA_DIRS[2])
+
+local caFile --- @type string? # handed to CURLOPT_CAINFO
+local caPath --- @type string? # handed to CURLOPT_CAPATH
+local caBlob --- @type ffi.cdata*? # struct curl_blob storage
+local caBlobPtr --- @type ffi.cdata*? # the struct curl_blob* libcurl is given
+local caBlobPem --- @type string? # the PEM `caBlob` points into; kept alive for the process
+
 if jit.os ~= "Windows" then
 	local bundled = here .. "cacert.pem"
+	local envFile = os.getenv("CURL_CA_BUNDLE")
+	if envFile == nil or envFile == "" then envFile = os.getenv("SSL_CERT_FILE") end
+	local envDir = os.getenv("CURL_CA_PATH")
+	if envDir == nil or envDir == "" then envDir = os.getenv("SSL_CERT_DIR") end
 
-	if io.open(bundled, "rb") then
-		defaultCainfo = bundled
-	else
-		local certs ---@type string[]
-		if isAndroid then
-			certs = { "/data/data/com.termux/files/usr/etc/tls/cert.pem" }
-		else
-			certs = { "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem" }
+	if isFile(bundled) then
+		caFile = bundled
+	elseif envFile ~= nil and isFile(envFile) then
+		caFile = envFile
+	elseif isAndroid then
+		-- The Conscrypt APEX carries the current roots on Android 14+; /system is the base store.
+		for _, dir in ipairs(ANDROID_CA_DIRS) do
+			if isDir(dir) then
+				caPath = dir
+				break
+			end
 		end
-
-		for _, p in ipairs(certs) do
-			if io.open(p, "rb") then
-				defaultCainfo = p
+	else
+		for _, candidate in ipairs(CA_FILE_CANDIDATES) do
+			if isFile(candidate) then
+				caFile = candidate
 				break
 			end
 		end
 
-		if not defaultCainfo then
-			local ok, pem = pcall(require, "curl-sys.cacert")
-			if ok then
-				---@cast pem string
-				defaultCainfoBlob       = ffi.new("struct curl_blob")
-				defaultCainfoBlob.data  = ffi.cast("void *", pem)
-				defaultCainfoBlob.len   = #pem
-				defaultCainfoBlob.flags = 0
+		if caFile == nil then
+			if envDir ~= nil and isDir(envDir) then
+				caPath = envDir
+			elseif isDir("/etc/ssl/certs") then
+				caPath = "/etc/ssl/certs"
 			end
 		end
+	end
+
+	if caFile == nil and caPath == nil then
+		-- No usable store on this system after all: fall back to the Mozilla roots bundled next to
+		-- the binding at build time.
+		local ok, pem = pcall(require, "curl-sys.cacert")
+		if ok and type(pem) == "string" and #pem > 0 then
+			caBlobPem = pem
+			caBlob = ffi.new("struct curl_blob")
+			caBlob.data = ffi.cast("void *", caBlobPem)
+			caBlob.len = #caBlobPem
+			caBlob.flags = 0 -- CURL_BLOB_NOCOPY: the string in caBlobPem stays alive above
+			caBlobPtr = ffi.cast("struct curl_blob *", caBlob)
+		end
+	end
+end
+
+--- Points an easy handle at this process's CA source. Setting CAINFO and CAPATH marks them as
+--- custom even when the value is NULL, which is what stops libcurl from substituting
+--- CURL_CA_BUNDLE/CURL_CA_PATH from its config header for the option left unset here.
+---@param handle ffi.cdata*
+local function applyCa(handle)
+	if caFile ~= nil then
+		lib.curl_easy_setopt(handle, OPT.CAINFO, caFile)
+		lib.curl_easy_setopt(handle, OPT.CAPATH, ffi.cast("char *", nil))
+	elseif caPath ~= nil then
+		lib.curl_easy_setopt(handle, OPT.CAINFO, ffi.cast("char *", nil))
+		lib.curl_easy_setopt(handle, OPT.CAPATH, caPath)
+	elseif caBlobPtr ~= nil then
+		lib.curl_easy_setopt(handle, OPT.CAINFO, ffi.cast("char *", nil))
+		lib.curl_easy_setopt(handle, OPT.CAPATH, ffi.cast("char *", nil))
+		lib.curl_easy_setopt(handle, OPT.CAINFO_BLOB, caBlobPtr)
 	end
 end
 
@@ -174,11 +253,7 @@ local function request(opts)
 	setlong(OPT.FOLLOWLOCATION, (opts.followRedirects == false) and 0 or 1)
 	setlong(OPT.SSL_VERIFYPEER, (opts.verifySsl == false) and 0 or 1)
 	setlong(OPT.SSL_VERIFYHOST, (opts.verifySsl == false) and 0 or 2)
-	if defaultCainfo then
-		lib.curl_easy_setopt(handle, OPT.CAINFO, defaultCainfo)
-	elseif defaultCainfoBlob then
-		lib.curl_easy_setopt(handle, OPT.CAINFO_BLOB, defaultCainfoBlob)
-	end
+	applyCa(handle)
 
 	if opts.timeout then setlong(OPT.TIMEOUT, opts.timeout) end
 	if opts.verbose then setlong(OPT.VERBOSE, 1) end
@@ -285,11 +360,7 @@ function curl.download(url, path, opts)
 	setlong(OPT.FOLLOWLOCATION, 1)
 	setlong(OPT.SSL_VERIFYPEER, (opts and opts.verifySsl == false) and 0 or 1)
 	setlong(OPT.SSL_VERIFYHOST, (opts and opts.verifySsl == false) and 0 or 2)
-	if defaultCainfo then
-		lib.curl_easy_setopt(handle, OPT.CAINFO, defaultCainfo)
-	elseif defaultCainfoBlob then
-		lib.curl_easy_setopt(handle, OPT.CAINFO_BLOB, defaultCainfoBlob)
-	end
+	applyCa(handle)
 	lib.curl_easy_setopt(handle, OPT.WRITEDATA, f)
 
 	if opts and opts.timeout then setlong(OPT.TIMEOUT, opts.timeout) end
@@ -367,11 +438,7 @@ local function setupTransferEasy(easy, state, o)
 	setLong(easy, OPT.FOLLOWLOCATION, (o.followRedirects == false) and 0 or 1)
 	setLong(easy, OPT.SSL_VERIFYPEER, (o.verifySsl == false) and 0 or 1)
 	setLong(easy, OPT.SSL_VERIFYHOST, (o.verifySsl == false) and 0 or 2)
-	if defaultCainfo then
-		lib.curl_easy_setopt(easy, OPT.CAINFO, defaultCainfo)
-	elseif defaultCainfoBlob then
-		lib.curl_easy_setopt(easy, OPT.CAINFO_BLOB, defaultCainfoBlob)
-	end
+	applyCa(easy)
 	if o.timeout then setLong(easy, OPT.TIMEOUT, o.timeout) end
 	if o.useragent then lib.curl_easy_setopt(easy, OPT.USERAGENT, o.useragent) end
 	if o.username then lib.curl_easy_setopt(easy, OPT.USERNAME, o.username) end

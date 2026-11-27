@@ -29,6 +29,11 @@ else
 	local isAndroid = (build.target or ""):find("android", 1, true) ~= nil
 	local hostDeps = isAndroid and "OFF" or "ON"
 	local tlsArgs = " -DCURL_USE_OPENSSL=ON"
+	-- CMake's "auto" CA detection looks at the machine running the build, and it only skips the
+	-- search when it knows it is cross-compiling (a toolchain file); a plain --target compiler
+	-- hides that, so a host /etc/ssl path landed in curl_config.h and a phone tried to read it
+	-- (CURLE_SSL_CACERT_BADFILE, 77). Pick the target's store at runtime and bake no path.
+	local caArgs = " -DCURL_CA_BUNDLE=none -DCURL_CA_PATH=none"
 
 	if isAndroid then
 		local version = "3.6.2"
@@ -50,7 +55,7 @@ else
 			.. ' -DMBEDCRYPTO_LIBRARY="' .. lib .. 'libmbedcrypto.a"'
 	end
 	---@format disable-next
-	build:sh('cmake -S "' .. srcDir .. '" -B "' .. buildDir .. '" -GNinja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-g0 -DBUILD_SHARED_LIBS=ON -DBUILD_CURL_EXE=OFF -DENABLE_CURL_MANUAL=OFF -DBUILD_LIBCURL_DOCS=OFF' .. tlsArgs .. ' -DCURL_USE_LIBSSH2=' .. hostDeps .. ' -DCURL_USE_PKGCONFIG=' .. hostDeps .. ' -DCURL_USE_LIBPSL=OFF -DCURL_ZSTD=OFF -DCURL_BROTLI=OFF -DCURL_ZLIB=OFF -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF -DCURL_DISABLE_LDAP=ON -DCURL_DISABLE_FTP=ON -DCURL_DISABLE_FILE=ON -DCURL_DISABLE_TELNET=ON -DCURL_DISABLE_TFTP=ON -DCURL_DISABLE_SMTP=ON -DCURL_DISABLE_POP3=ON -DCURL_DISABLE_IMAP=ON -DCURL_DISABLE_GOPHER=ON -DCURL_DISABLE_MQTT=ON -DCURL_DISABLE_RTSP=ON -DCURL_DISABLE_DICT=ON -DCURL_DISABLE_COOKIES=ON')
+	build:sh('cmake -S "' .. srcDir .. '" -B "' .. buildDir .. '" -GNinja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-g0 -DBUILD_SHARED_LIBS=ON -DBUILD_CURL_EXE=OFF -DENABLE_CURL_MANUAL=OFF -DBUILD_LIBCURL_DOCS=OFF' .. tlsArgs .. ' -DCURL_USE_LIBSSH2=' .. hostDeps .. ' -DCURL_USE_PKGCONFIG=' .. hostDeps .. ' -DCURL_USE_LIBPSL=OFF -DCURL_ZSTD=OFF -DCURL_BROTLI=OFF -DCURL_ZLIB=OFF -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF -DCURL_DISABLE_LDAP=ON -DCURL_DISABLE_FTP=ON -DCURL_DISABLE_FILE=ON -DCURL_DISABLE_TELNET=ON -DCURL_DISABLE_TFTP=ON -DCURL_DISABLE_SMTP=ON -DCURL_DISABLE_POP3=ON -DCURL_DISABLE_IMAP=ON -DCURL_DISABLE_GOPHER=ON -DCURL_DISABLE_MQTT=ON -DCURL_DISABLE_RTSP=ON -DCURL_DISABLE_DICT=ON -DCURL_DISABLE_COOKIES=ON' .. caArgs)
 	build:sh('cmake --build "' .. buildDir .. '" --parallel')
 	build:copy("curl/build/lib/" .. libName, libName)
 
