@@ -3,6 +3,16 @@
 	"description": "Bindings to curl for lde.",
 	"authors": ["David Cruz <david@bycruz.dev>"],
 	"version": "0.1.5",
+	"dependencies": {
+		"mbedtls-sys": { "git": "https://github.com/lde-org/mbedtls-sys.git", "optional": true }
+	},
+	"features": {
+		"default": ["mbedtls", "vendored"],
+		"mbedtls": ["mbedtls"],
+		"openssl": ["openssl"],
+		"vendored": ["vendored"],
+		"unix": ["mbedtls-sys"]
+	},
 	"devDependencies": {
 		"lde-test": { "git": "https://github.com/lde-org/lde" },
 		"lde-build": { "git": "https://github.com/lde-org/lde" }
