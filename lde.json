@@ -2,9 +2,12 @@
 	"name": "curl-sys",
 	"description": "Bindings to curl for lde.",
 	"authors": ["David Cruz <david@bycruz.dev>"],
-	"version": "0.1.5",
+	"version": "0.1.6",
 	"dependencies": {
-		"mbedtls-sys": { "git": "https://github.com/lde-org/mbedtls-sys.git", "optional": true }
+		"mbedtls-sys": {
+			"git": "https://github.com/lde-org/mbedtls-sys.git",
+			"optional": true
+		}
 	},
 	"features": {
 		"default": ["mbedtls", "vendored"],
