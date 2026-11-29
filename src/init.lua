@@ -138,6 +138,14 @@ if jit.os ~= "Windows" then
 				break
 			end
 		end
+		-- Termux without an Android system image (e.g. the termux-docker CI container) still ships
+		-- its own maintained bundle under $PREFIX.
+		if caPath == nil then
+			local prefix = os.getenv("PREFIX")
+			if prefix == nil or prefix == "" then prefix = "/data/data/com.termux/files/usr" end
+			local termuxBundle = prefix .. "/etc/tls/cert.pem"
+			if isFile(termuxBundle) then caFile = termuxBundle end
+		end
 	else
 		for _, candidate in ipairs(CA_FILE_CANDIDATES) do
 			if isFile(candidate) then
