@@ -4,12 +4,14 @@ local curl = require("curl-sys")
 test.it("GET returns 200 for lde.sh", function()
 	local res, err = curl.get("https://lde.sh")
 	test.falsy(err)
+	test.truthy(res)
 	test.equal(res.status, 200)
 end)
 
 test.it("GET returns 200 for httpbin.org", function()
 	local res, err = curl.get("https://httpbin.org/get")
 	test.falsy(err)
+	test.truthy(res)
 	test.equal(res.status, 200)
 	test.truthy(res.body:find("url"))
 end)
@@ -17,6 +19,7 @@ end)
 test.it("GET populates effectiveUrl and totalTime", function()
 	local res, err = curl.get("https://httpbin.org/get")
 	test.falsy(err)
+	test.truthy(res)
 	test.truthy(res.effectiveUrl)
 	test.truthy(res.totalTime > 0)
 end)
@@ -26,6 +29,7 @@ test.it("POST sends body and returns 200", function()
 		headers = { ["Content-Type"] = "application/x-www-form-urlencoded" }
 	})
 	test.falsy(err)
+	test.truthy(res)
 	test.equal(res.status, 200)
 	test.truthy(res.body:find("hello"))
 end)
@@ -33,12 +37,14 @@ end)
 test.it("request follows redirects by default", function()
 	local res, err = curl.get("http://example.com")
 	test.falsy(err)
+	test.truthy(res)
 	test.equal(res.status, 200)
 end)
 
 test.it("request with custom method works", function()
 	local res, err = curl.request({ url = "https://httpbin.org/put", method = "PUT", body = "{}", headers = { ["Content-Type"] = "application/json" } })
 	test.falsy(err)
+	test.truthy(res)
 	test.equal(res.status, 200)
 end)
 
@@ -71,7 +77,11 @@ end)
 
 test.it("request calls progress callback", function()
 	local called = 0
-	---@type (fun(dltotal: any, dlnow: any, ultotal: any, ulnow: any): boolean|number|nil)
+	---@param dltotal number
+	---@param dlnow number
+	---@param ultotal number
+	---@param ulnow number
+	---@type curl.CurlProgressCallback
 	local progress = function(dltotal, dlnow, ultotal, ulnow)
 		called = called + 1
 		return nil
@@ -81,6 +91,7 @@ test.it("request calls progress callback", function()
 		progress = progress,
 	})
 	test.falsy(err)
+	test.truthy(res)
 	test.equal(res.status, 200)
 	test.truthy(called > 0)
 end)
@@ -89,6 +100,10 @@ test.it("request progress callback can abort", function()
 	local count = 0
 	local res, err = curl.request({
 		url = "https://httpbin.org/get",
+		---@param dltotal number
+		---@param dlnow number
+		---@param ultotal number
+		---@param ulnow number
 		progress = function(dltotal, dlnow, ultotal, ulnow)
 			count = count + 1
 			return true -- abort immediately
@@ -102,7 +117,11 @@ end)
 test.it("download calls progress callback", function()
 	local path = os.tmpname()
 	local called = 0
-	---@type (fun(dltotal: any, dlnow: any, ultotal: any, ulnow: any): boolean|number|nil)
+	---@param dltotal number
+	---@param dlnow number
+	---@param ultotal number
+	---@param ulnow number
+	---@type curl.CurlProgressCallback
 	local progress = function(dltotal, dlnow, ultotal, ulnow)
 		called = called + 1
 		return nil
@@ -118,6 +137,10 @@ test.it("download progress callback can abort", function()
 	local path = os.tmpname()
 	local count = 0
 	local ok, err = curl.download("https://httpbin.org/get", path, {
+		---@param dltotal number
+		---@param dlnow number
+		---@param ultotal number
+		---@param ulnow number
 		progress = function(dltotal, dlnow, ultotal, ulnow)
 			count = count + 1
 			return true -- abort immediately
@@ -160,12 +183,13 @@ test.it("batch runs parallel GETs and preserves add order", function()
 		test.equal(r.status, 200)
 		test.truthy(assert(r.body):find("url"))
 		test.truthy(r.effectiveUrl)
-		test.truthy(r.totalTime > 0)
+		test.truthy(r.totalTime and r.totalTime > 0)
 	end
 end)
 
 test.it("batch POST sends body and returns 200", function()
 	local b = curl.batch()
+	test.truthy(b)
 	b:add("https://httpbin.org/post", {
 		method = "POST",
 		body = "hello=world",
@@ -174,13 +198,15 @@ test.it("batch POST sends body and returns 200", function()
 	local results = b:runAll()
 	b:close()
 
-	test.equal(results[1].ok, true)
-	test.equal(results[1].status, 200)
-	test.truthy(assert(results[1].body):find("hello"))
+	local first = assert(results[1])
+	test.equal(first.ok, true)
+	test.equal(first.status, 200)
+	test.truthy(assert(first.body):find("hello"))
 end)
 
 test.it("batch request with custom method works", function()
 	local b = curl.batch()
+	test.truthy(b)
 	b:add("https://httpbin.org/put", {
 		method = "PUT",
 		body = "{}",
@@ -189,33 +215,39 @@ test.it("batch request with custom method works", function()
 	local results = b:runAll()
 	b:close()
 
-	test.equal(results[1].ok, true)
-	test.equal(results[1].status, 200)
+	local first = assert(results[1])
+	test.equal(first.ok, true)
+	test.equal(first.status, 200)
 end)
 
 test.it("batch follows redirects by default", function()
 	local b = curl.batch()
+	test.truthy(b)
 	b:add("http://example.com")
 	local results = b:runAll()
 	b:close()
 
-	test.equal(results[1].ok, true)
-	test.equal(results[1].status, 200)
+	local first = assert(results[1])
+	test.equal(first.ok, true)
+	test.equal(first.status, 200)
 end)
 
 test.it("batch download writes files to disk", function()
 	local path1 = os.tmpname()
 	local path2 = os.tmpname()
 	local b = curl.batch()
+	test.truthy(b)
 	b:add("https://httpbin.org/get", { path = path1 })
 	b:add("https://httpbin.org/get", { path = path2 })
 	local results = b:runAll()
 	b:close()
 
-	test.equal(results[1].ok, true)
-	test.equal(results[1].path, path1)
-	test.equal(results[2].ok, true)
-	test.equal(results[2].path, path2)
+	local first = assert(results[1])
+	local second = assert(results[2])
+	test.equal(first.ok, true)
+	test.equal(first.path, path1)
+	test.equal(second.ok, true)
+	test.equal(second.path, path2)
 
 	for _, p in ipairs({ path1, path2 }) do
 		local f = io.open(p, "r")
@@ -231,35 +263,43 @@ end)
 
 test.it("batch reports per-transfer errors", function()
 	local b = curl.batch()
+	test.truthy(b)
 	b:add("https://httpbin.org/get")
 	b:add("http://nonexistent.invalid.host/get", { timeout = 5 })
 	local results = b:runAll()
 	b:close()
 
-	test.equal(results[1].ok, true)
-	test.equal(results[1].status, 200)
-	test.equal(results[2].ok, false)
-	test.truthy(results[2].err)
+	local first = assert(results[1])
+	local second = assert(results[2])
+	test.equal(first.ok, true)
+	test.equal(first.status, 200)
+	test.equal(second.ok, false)
+	test.truthy(second.err)
 end)
 
 test.it("batch add with unwritable path reports error", function()
 	local b = curl.batch()
+	test.truthy(b)
 	b:add("https://httpbin.org/get", { path = "/nonexistent-dir/foo.bin" })
 	local results = b:runAll()
 	b:close()
 
-	test.equal(results[1].ok, false)
-	test.truthy(assert(results[1].err):find("fopen"))
+	local first = assert(results[1])
+	test.equal(first.ok, false)
+	test.truthy(assert(first.err):find("fopen"))
 end)
 
 test.it("batch progress callback reports done/total", function()
 	local done, total = 0, 0
 	local b = curl.batch({
+		---@param d number
+		---@param t number
 		progress = function(d, t)
 			done = d
 			total = t
 		end,
 	})
+	test.truthy(b)
 	b:add("https://httpbin.org/get")
 	b:add("https://httpbin.org/get")
 	local results = b:runAll()
@@ -273,7 +313,12 @@ end)
 test.it("batch per-transfer progress callback can abort", function()
 	local count = 0
 	local b = curl.batch()
+	test.truthy(b)
 	b:add("https://httpbin.org/get", {
+		---@param dltotal number
+		---@param dlnow number
+		---@param ultotal number
+		---@param ulnow number
 		progress = function(dltotal, dlnow, ultotal, ulnow)
 			count = count + 1
 			return true -- abort immediately
@@ -282,13 +327,15 @@ test.it("batch per-transfer progress callback can abort", function()
 	local results = b:runAll()
 	b:close()
 
-	test.equal(results[1].ok, false)
-	test.truthy(results[1].err)
+	local first = assert(results[1])
+	test.equal(first.ok, false)
+	test.truthy(first.err)
 	test.equal(count, 1)
 end)
 
 test.it("batch pump/wait drive transfers incrementally", function()
 	local b = curl.batch()
+	test.truthy(b)
 	b:add("https://httpbin.org/get")
 	b:add("https://httpbin.org/get")
 
@@ -300,18 +347,22 @@ test.it("batch pump/wait drive transfers incrementally", function()
 
 	local results = b:results()
 	b:close()
-	test.equal(results[1].ok, true)
-	test.equal(results[1].status, 200)
-	test.equal(results[2].ok, true)
-	test.equal(results[2].status, 200)
+	local first = assert(results[1])
+	local second = assert(results[2])
+	test.equal(first.ok, true)
+	test.equal(first.status, 200)
+	test.equal(second.ok, true)
+	test.equal(second.status, 200)
 end)
 
 test.it("batch results before completion report unfinished transfers", function()
 	local b = curl.batch()
+	test.truthy(b)
 	b:add("https://httpbin.org/get")
 	local results = b:results()
 	b:close()
 
-	test.equal(results[1].ok, false)
-	test.equal(results[1].err, "transfer not finished")
+	local first = assert(results[1])
+	test.equal(first.ok, false)
+	test.equal(first.err, "transfer not finished")
 end)

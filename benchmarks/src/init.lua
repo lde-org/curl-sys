@@ -1,6 +1,8 @@
 local ffi = require("ffi")
 local curl = require("curl-sys")
 
+local now
+
 if ffi.os == "Windows" then
 	ffi.cdef [[
 		typedef union { struct { uint32_t lo, hi; }; uint64_t val; } LARGE_INTEGER;
@@ -9,23 +11,21 @@ if ffi.os == "Windows" then
 	]]
 	local freq = ffi.new("LARGE_INTEGER")
 	ffi.C.QueryPerformanceFrequency(freq)
-	local f = tonumber(freq.val)
-	---@return number
-	function now()
+	local f = assert(tonumber(freq.val))
+	now = function()
 		local t = ffi.new("LARGE_INTEGER")
 		ffi.C.QueryPerformanceCounter(t)
-		return tonumber(t.val) * 1e9 / f
+		return assert(tonumber(t.val)) * 1e9 / f
 	end
 else
 	ffi.cdef [[
 		typedef struct { long tv_sec; long tv_nsec; } timespec;
 		int clock_gettime(int clk_id, timespec *tp);
 	]]
-	---@return number
-	function now()
+	now = function()
 		local t = ffi.new("timespec")
 		ffi.C.clock_gettime(1, t)
-		return tonumber(t.tv_sec) * 1e9 + tonumber(t.tv_nsec)
+		return assert(tonumber(t.tv_sec)) * 1e9 + assert(tonumber(t.tv_nsec))
 	end
 end
 

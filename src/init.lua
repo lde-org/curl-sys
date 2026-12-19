@@ -82,7 +82,6 @@ local OPT = {
 -- builds may still carry a path, so `applyCa` clears both before setting the real source.
 
 --- @param path string
---- @return boolean
 local function isFile(path)
 	local file = io.open(path, "rb")
 	if file == nil then return false end
@@ -115,8 +114,8 @@ local isAndroid = rawget(_G, "LDE_ANDROID_APP") ~= nil or os.getenv("ANDROID_ROO
 
 local caFile --- @type string? # handed to CURLOPT_CAINFO
 local caPath --- @type string? # handed to CURLOPT_CAPATH
-local caBlob --- @type ffi.cdata*? # struct curl_blob storage
-local caBlobPtr --- @type ffi.cdata*? # the struct curl_blob* libcurl is given
+local caBlob --- @type curl_blob? # struct curl_blob storage
+local caBlobPtr --- @type ffi.ptr<curl_blob>? # the struct curl_blob* libcurl is given
 local caBlobPem --- @type string? # the PEM `caBlob` points into; kept alive for the process
 
 if jit.os ~= "Windows" then
@@ -181,7 +180,7 @@ end
 --- Points an easy handle at this process's CA source. Setting CAINFO and CAPATH marks them as
 --- custom even when the value is NULL, which is what stops libcurl from substituting
 --- CURL_CA_BUNDLE/CURL_CA_PATH from its config header for the option left unset here.
----@param handle ffi.cdata*
+---@param handle ffi.ptr<CURL>
 local function applyCa(handle)
 	if caFile ~= nil then
 		lib.curl_easy_setopt(handle, OPT.CAINFO, caFile)
@@ -204,7 +203,7 @@ local INFO      = {
 	EFFECTIVE_URL = 0x100001
 }
 
---- @alias curl.CurlProgressCallback fun(dltotal: any, dlnow: any, ultotal: any, ulnow: any): boolean|number|nil
+--- @alias curl.CurlProgressCallback fun(dltotal: number, dlnow: number, ultotal: number, ulnow: number): boolean|number|nil
 
 --- @class curl.CurlResponse
 --- @field status number HTTP status code
@@ -225,7 +224,7 @@ local INFO      = {
 --- @field username? string Username for auth
 --- @field password? string Password for auth
 --- @field verifySsl? boolean Verify SSL cert (default: true)
---- @field progress? (fun(dltotal: any, dlnow: any, ultotal: any, ulnow: any): boolean|number|nil) Progress callback; return truthy to abort
+--- @field progress? curl.CurlProgressCallback Progress callback; return truthy to abort
 
 -- pre-allocated output slots reused across requests
 local statusOut = ffi.new("long[1]")
@@ -237,7 +236,7 @@ local urlOut    = ffi.new("char*[1]")
 local buf       = buffer.new()
 local writeCb   = ffi.cast("curl_write_callback", function(ptr, size, nmemb, _)
 	local len = size * nmemb
-	buf:putcdata(ffi.cast("void*", ptr), len)
+	buf:putcdata(ptr, len)
 	return len
 end)
 
@@ -245,6 +244,8 @@ end)
 local handle    = lib.curl_easy_init()
 assert(handle ~= nil, "curl_easy_init failed")
 
+---@param opt number
+---@param val number
 local function setlong(opt, val)
 	lib.curl_easy_setopt(handle, opt, ffi.cast("long", val))
 end
@@ -271,9 +272,13 @@ local function request(opts)
 
 	local progressCb
 	if opts.progress then
+		local progress = opts.progress
 		progressCb = ffi.cast("curl_xferinfo_callback", function(_, dltotal, dlnow, ultotal, ulnow)
-			return (opts.progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
-				assert(tonumber(ultotal)), assert(tonumber(ulnow))) and 1 or 0) --[[@as number]]
+			if progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
+				assert(tonumber(ultotal)), assert(tonumber(ulnow))) then
+				return 1
+			end
+			return 0
 		end)
 		setlong(OPT.NOPROGRESS, 0)
 		lib.curl_easy_setopt(handle, OPT.XFERINFOFUNCTION, progressCb)
@@ -378,9 +383,13 @@ function curl.download(url, path, opts)
 
 	local progressCb
 	if opts and opts.progress then
+		local progress = opts.progress
 		progressCb = ffi.cast("curl_xferinfo_callback", function(_, dltotal, dlnow, ultotal, ulnow)
-			return (opts.progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
-				assert(tonumber(ultotal)), assert(tonumber(ulnow))) and 1 or 0) --[[@as number]]
+			if progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
+				assert(tonumber(ultotal)), assert(tonumber(ulnow))) then
+				return 1
+			end
+			return 0
 		end)
 
 		setlong(OPT.NOPROGRESS, 0)
@@ -432,11 +441,15 @@ local CURLMSG_DONE = 1
 --- Stable table key for a CURL* handle. LuaJIT hashes cdata by identity, not
 --- pointer value, so two cdata objects for the same handle would miss each
 --- other as table keys. Using the raw address as a number sidesteps that.
+---@param easy ffi.ptr<CURL>
 local function easyKey(easy)
-	return tonumber(ffi.cast("intptr_t", easy))
+	return assert(tonumber(ffi.cast("intptr_t", easy)))
 end
 
 --- Set a long-valued option on an arbitrary easy handle.
+---@param easy ffi.ptr<CURL>
+---@param opt number
+---@param val number
 local function setLong(easy, opt, val)
 	lib.curl_easy_setopt(easy, opt, ffi.cast("long", val))
 end
@@ -489,7 +502,12 @@ end
 ---@field password string?
 ---@field verifySsl boolean?
 ---@field followRedirects boolean?
----@field progress (fun(done: number, total: number): boolean|number|nil)?
+---@field progress curl.CurlProgressCallback?
+
+---@alias curl.BatchProgressCallback fun(done: integer, total: integer): boolean|number|nil
+
+---@class curl.BatchConfig
+---@field progress? curl.BatchProgressCallback called when a transfer finishes
 
 ---@class curl.TransferState
 ---@field url string
@@ -498,13 +516,13 @@ end
 ---@field file ffi.ptr<FILE>?
 ---@field slist ffi.ptr<curl_slist>?
 ---@field buf string.buffer?
----@field writeCb ffi.cdata*?
----@field progressCb ffi.cdata*?
----@field statusOut ffi.cdata*
----@field timeOut ffi.cdata*
----@field ctOut ffi.cdata*
----@field urlOut ffi.cdata*
----@field result table?
+---@field writeCb curl_write_callback?
+---@field progressCb curl_xferinfo_callback?
+---@field statusOut ffi.array<ffi.long, 1>
+---@field timeOut ffi.array<ffi.double, 1>
+---@field ctOut ffi.array<ffi.ptr<ffi.char>, 1>
+---@field urlOut ffi.array<ffi.ptr<ffi.char>, 1>
+---@field result curl.BatchResult?
 
 ---@class curl.BatchResult
 ---@field ok boolean
@@ -521,12 +539,11 @@ end
 ---@field transfers table<number, curl.TransferState>
 ---@field order curl.TransferState[]
 ---@field doneCount integer
----@field opts table
+---@field opts curl.BatchConfig
 local Batch = {}
 Batch.__index = Batch
 
----@param opts table?
----  - `progress`: fun(done: integer, total: integer)? called when a transfer finishes
+---@param opts curl.BatchConfig?
 ---@return curl.CurlBatch?, string?
 function Batch.new(opts)
 	local m = lib.curl_multi_init()
@@ -543,6 +560,7 @@ end
 --- Frees a transfer's callbacks once its handle is gone. LuaJIT has room for only so many C
 --- callbacks at once and never takes one back on its own, so a batch that kept them ran out after
 --- some hundreds of transfers and every later `add` failed with "too many callbacks".
+---@param state curl.TransferState
 local function freeCallbacks(state)
 	if state.writeCb then
 		state.writeCb:free()
@@ -562,21 +580,23 @@ function Batch:add(url, opts)
 	opts = opts or {}
 	opts.url = opts.url or url
 
-	local easy = lib.curl_easy_init()
-	if easy == nil then
-		self.order[#self.order + 1] = { result = { ok = false, err = "curl_easy_init failed" } }
-		return #self.order
-	end
-
 	---@type curl.TransferState
 	local state = { url = url, opts = opts, statusOut = ffi.new("long[1]"),
 		timeOut = ffi.new("double[1]"), ctOut = ffi.new("char*[1]"), urlOut = ffi.new("char*[1]") }
+
+	local easy = lib.curl_easy_init()
+	if easy == nil then
+		state.result = { ok = false, err = "curl_easy_init failed" }
+		self.order[#self.order + 1] = state
+		return #self.order
+	end
 
 	if opts.path then
 		local f = ffi.C.fopen(opts.path, "wb")
 		if f == nil then
 			lib.curl_easy_cleanup(easy)
-			self.order[#self.order + 1] = { result = { ok = false, err = "fopen failed: " .. opts.path } }
+			state.result = { ok = false, err = "fopen failed: " .. opts.path }
+			self.order[#self.order + 1] = state
 			self.doneCount = self.doneCount + 1
 			return #self.order
 		end
@@ -592,16 +612,14 @@ function Batch:add(url, opts)
 		lib.curl_easy_setopt(easy, OPT.WRITEFUNCTION, state.writeCb)
 	end
 
-	-- per-transfer getinfo output slots (never shared across handles)
-	state.statusOut = ffi.new("long[1]")
-	state.timeOut   = ffi.new("double[1]")
-	state.ctOut     = ffi.new("char*[1]")
-	state.urlOut    = ffi.new("char*[1]")
-
 	if opts.progress then
+		local progress = opts.progress
 		state.progressCb = ffi.cast("curl_xferinfo_callback", function(_, dltotal, dlnow, ultotal, ulnow)
-			return (opts.progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
-				assert(tonumber(ultotal)), assert(tonumber(ulnow))) and 1 or 0) --[[@as number]]
+			if progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
+				assert(tonumber(ultotal)), assert(tonumber(ulnow))) then
+				return 1
+			end
+			return 0
 		end)
 		setLong(easy, OPT.NOPROGRESS, 0)
 		lib.curl_easy_setopt(easy, OPT.XFERINFOFUNCTION, state.progressCb)
@@ -615,7 +633,8 @@ function Batch:add(url, opts)
 		if state.slist then lib.curl_slist_free_all(state.slist) end
 		lib.curl_easy_cleanup(easy)
 		freeCallbacks(state)
-		self.order[#self.order + 1] = { result = { ok = false, err = "curl_multi_add_handle failed: " .. tostring(tonumber(code)) } }
+		state.result = { ok = false, err = "curl_multi_add_handle failed: " .. tostring(tonumber(code)) }
+		self.order[#self.order + 1] = state
 		self.doneCount = self.doneCount + 1
 		return #self.order
 	end
@@ -668,7 +687,7 @@ function Batch:pump()
 					state.result = {
 						ok           = true,
 						status       = tonumber(state.statusOut[0]),
-						body         = state.buf:tostring(),
+						body         = state.buf and state.buf:tostring(),
 						totalTime    = tonumber(state.timeOut[0]),
 						contentType  = state.ctOut[0] ~= nil and ffi.string(state.ctOut[0]) or nil,
 						effectiveUrl = state.urlOut[0] ~= nil and ffi.string(state.urlOut[0]) or nil,
@@ -676,7 +695,8 @@ function Batch:pump()
 				end
 				self.transfers[easyKey(easy)] = nil
 				self.doneCount = self.doneCount + 1
-				if self.opts.progress then self.opts.progress(self.doneCount, #self.order) end
+				local progress = self.opts.progress
+				if progress then progress(self.doneCount, #self.order) end
 				cleanupTransfer(self, easy, state)
 			end
 		end
@@ -687,7 +707,6 @@ end
 
 --- Block until a transfer makes progress or `ms` elapses.
 ---@param ms integer?
----@param ms number?
 ---@return nil
 function Batch:wait(ms)
 	local numfds = ffi.new("int[1]")
@@ -726,7 +745,7 @@ function Batch:close()
 	end
 end
 
----@param opts table?
+---@param opts curl.BatchConfig?
 ---@return curl.CurlBatch?, string?
 function curl.batch(opts)
 	return Batch.new(opts)
