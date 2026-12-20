@@ -247,6 +247,20 @@ local writeCb   = ffi.cast("curl_write_callback", function(ptr, size, nmemb, _)
 	return len
 end)
 
+-- One progress callback serves every `request` and `download`, calling the running transfer's
+-- `progress` through `activeProgress`: LuaJIT has a fixed number of FFI callback slots, so a
+-- caller making thousands of requests with progress must not cast one per request.
+---@type curl.CurlProgressCallback?
+local activeProgress
+local progressCb = ffi.cast("curl_xferinfo_callback", function(_, dltotal, dlnow, ultotal, ulnow)
+	local progress = activeProgress
+	if progress ~= nil and progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
+		assert(tonumber(ultotal)), assert(tonumber(ulnow))) then
+		return 1
+	end
+	return 0
+end)
+
 -- persistent curl handle reused across requests
 local handle    = lib.curl_easy_init()
 assert(handle ~= nil, "curl_easy_init failed")
@@ -277,16 +291,8 @@ local function request(opts)
 	if opts.username then lib.curl_easy_setopt(handle, OPT.USERNAME, opts.username) end
 	if opts.password then lib.curl_easy_setopt(handle, OPT.PASSWORD, opts.password) end
 
-	local progressCb
 	if opts.progress then
-		local progress = opts.progress
-		progressCb = ffi.cast("curl_xferinfo_callback", function(_, dltotal, dlnow, ultotal, ulnow)
-			if progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
-				assert(tonumber(ultotal)), assert(tonumber(ulnow))) then
-				return 1
-			end
-			return 0
-		end)
+		activeProgress = opts.progress
 		setlong(OPT.NOPROGRESS, 0)
 		lib.curl_easy_setopt(handle, OPT.XFERINFOFUNCTION, progressCb)
 	end
@@ -312,9 +318,7 @@ local function request(opts)
 	end
 
 	local code = lib.curl_easy_perform(handle)
-	-- A callback holds one of the few slots LuaJIT has for them until it is freed, and the handle is
-	-- reset before it is used again, so nothing calls this one after the transfer.
-	if progressCb then progressCb:free() end
+	activeProgress = nil
 	if code ~= 0 then
 		if slist then lib.curl_slist_free_all(slist) end
 		return nil, ffi.string(lib.curl_easy_strerror(code))
@@ -388,23 +392,14 @@ function curl.download(url, path, opts)
 
 	if opts and opts.timeout then setlong(OPT.TIMEOUT, opts.timeout) end
 
-	local progressCb
 	if opts and opts.progress then
-		local progress = opts.progress
-		progressCb = ffi.cast("curl_xferinfo_callback", function(_, dltotal, dlnow, ultotal, ulnow)
-			if progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
-				assert(tonumber(ultotal)), assert(tonumber(ulnow))) then
-				return 1
-			end
-			return 0
-		end)
-
+		activeProgress = opts.progress
 		setlong(OPT.NOPROGRESS, 0)
 		lib.curl_easy_setopt(handle, OPT.XFERINFOFUNCTION, progressCb)
 	end
 
 	local code = lib.curl_easy_perform(handle)
-	if progressCb then progressCb:free() end
+	activeProgress = nil
 	ffi.C.fclose(f)
 
 	if code ~= 0 then

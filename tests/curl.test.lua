@@ -114,6 +114,15 @@ test.it("request progress callback can abort", function()
 	test.equal(count, 1)
 end)
 
+test.it("request progress survives more requests than LuaJIT has callback slots", function()
+	-- No network: the transfer fails at once, but a callback cast per request would still run out.
+	for _ = 1, 5000 do
+		local res, err = curl.request({ url = "nosuch://x", progress = function() end })
+		test.falsy(res)
+		test.equal(err, "Unsupported protocol")
+	end
+end)
+
 test.it("download calls progress callback", function()
 	local path = os.tmpname()
 	local called = 0
