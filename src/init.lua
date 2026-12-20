@@ -44,9 +44,16 @@ ffi.cdef [[
   };
 ]]
 
-local here = debug.getinfo(1, "S").source:sub(2):match("(.*[/\\])") or ""
+local here = debug.getinfo(1, "S").source:sub(2):match("(.*[/\\])")
 local libname = jit.os == "Windows" and "curl.dll" or (jit.os == "OSX" and "libcurl.dylib" or "libcurl.so")
-local lib = ffi.load(here .. libname)
+-- From a directory the library sits beside this file. In a bundle the module has no directory, and
+-- the bundle has written its native libraries out under `.lde-native` on package.cpath; in an APK
+-- neither applies, and the loader finds the library by name in the app's native library directory.
+local libStem = libname:match("^(.+)%.[^.]+$") or libname
+local libPath = here ~= nil and here .. libname
+	or package.searchpath("curl-sys/" .. libStem, package.cpath)
+	or libname
+local lib = ffi.load(libPath)
 
 lib.curl_global_init(3) -- CURL_GLOBAL_ALL
 
@@ -119,13 +126,13 @@ local caBlobPtr --- @type ffi.ptr<curl_blob>? # the struct curl_blob* libcurl is
 local caBlobPem --- @type string? # the PEM `caBlob` points into; kept alive for the process
 
 if jit.os ~= "Windows" then
-	local bundled = here .. "cacert.pem"
+	local bundled = here and (here .. "cacert.pem")
 	local envFile = os.getenv("CURL_CA_BUNDLE")
 	if envFile == nil or envFile == "" then envFile = os.getenv("SSL_CERT_FILE") end
 	local envDir = os.getenv("CURL_CA_PATH")
 	if envDir == nil or envDir == "" then envDir = os.getenv("SSL_CERT_DIR") end
 
-	if isFile(bundled) then
+	if bundled ~= nil and isFile(bundled) then
 		caFile = bundled
 	elseif envFile ~= nil and isFile(envFile) then
 		caFile = envFile
