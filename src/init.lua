@@ -395,7 +395,9 @@ end
 --- @param url string
 --- @param path string
 --- @param opts curl.CurlOptions|nil
---- @return boolean, string|nil
+--- @return boolean isDone # Also if the server answered with an error page, see `status`.
+--- @return string? err
+--- @return number? status # Of HTTP
 function curl.download(url, path, opts)
 	local f = ffi.C.fopen(path, "wb")
 	if f == nil then
@@ -426,7 +428,8 @@ function curl.download(url, path, opts)
 		return false, ffi.string(lib.curl_easy_strerror(code))
 	end
 
-	return true, nil
+	lib.curl_easy_getinfo(handle, INFO.RESPONSE_CODE, statusOut)
+	return true, nil, tonumber(statusOut[0])
 end
 
 -- ── Multi (parallel) transfers ────────────────────────────────────────────

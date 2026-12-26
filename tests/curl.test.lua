@@ -61,6 +61,14 @@ test.it("download writes file to disk", function()
 	test.truthy(content:find("url"))
 end)
 
+test.it("download gives the status, also of an error page", function()
+	local path = os.tmpname()
+	local ok, err, status = curl.download("https://github.com/lde-org/curl-sys/no-such-page", path)
+	os.remove(path)
+	test.truthy(ok, err)
+	test.equal(status, 404)
+end)
+
 test.it("download follows redirects and writes a non-empty tar.gz", function()
 	local path = os.tmpname() .. ".tar.gz"
 	local ok, err = curl.download("https://github.com/hoelzro/lua-term/archive/0.08.tar.gz", path)
