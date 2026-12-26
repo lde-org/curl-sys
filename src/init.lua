@@ -83,7 +83,8 @@ local OPT = {
 	HEADERDATA       = 10029,
 	SSLVERSION       = 32,
 	TIMEOUT_MS       = 155,
-	POSTFIELDSIZE    = 30120
+	POSTFIELDSIZE    = 30120,
+	BUFFERSIZE       = 98
 }
 
 -- What `tls` is for libcurl: the lowest version, and the highest above it.
@@ -452,6 +453,7 @@ ffi.cdef [[
   typedef struct curl_waitfd { curl_socket_t fd; short events; short revents; } curl_waitfd;
 
   CURLM *curl_multi_init(void);
+  CURLMcode curl_multi_setopt(CURLM *multi_handle, int option, ...);
   CURLMcode curl_multi_add_handle(CURLM *multi_handle, CURL *easy_handle);
   CURLMcode curl_multi_remove_handle(CURLM *multi_handle, CURL *easy_handle);
   CURLMcode curl_multi_perform(CURLM *multi_handle, int *running_handles);
@@ -462,6 +464,10 @@ ffi.cdef [[
 ]]
 
 local CURLMSG_DONE = 1
+local MAX_HOST_CONNECTIONS = 7
+
+-- The most libcurl reads at once. Its 16 KB are a system call for each record of TLS.
+local BUFFER_BYTES = 128 * 1024
 
 --- Stable table key for a CURL* handle. LuaJIT hashes cdata by identity, not
 --- pointer value, so two cdata objects for the same handle would miss each
@@ -489,6 +495,7 @@ local function setupTransferEasy(easy, state, o)
 	setLong(easy, OPT.SSL_VERIFYPEER, (o.verifySsl == false) and 0 or 1)
 	setLong(easy, OPT.SSL_VERIFYHOST, (o.verifySsl == false) and 0 or 2)
 	applyCa(easy)
+	setLong(easy, OPT.BUFFERSIZE, BUFFER_BYTES)
 	if o.timeout then setLong(easy, OPT.TIMEOUT_MS, math.ceil(o.timeout * 1000)) end
 	if o.tls then setLong(easy, OPT.SSLVERSION, assert(TLS_VERSIONS[o.tls], "curl-sys: tls is \"1.2\" or \"1.3\"")) end
 	if o.useragent then lib.curl_easy_setopt(easy, OPT.USERAGENT, o.useragent) end
@@ -536,6 +543,7 @@ end
 
 ---@class curl.BatchConfig
 ---@field progress? curl.BatchProgressCallback called when a transfer finishes
+---@field maxHostConnections integer? # Further transfers to the same host wait for one of these. No limit by default
 
 ---@class curl.TransferState
 ---@field url string
@@ -580,6 +588,9 @@ Batch.__index = Batch
 function Batch.new(opts)
 	local m = lib.curl_multi_init()
 	if m == nil then return nil, "curl_multi_init failed" end
+	if opts and opts.maxHostConnections then
+		lib.curl_multi_setopt(m, MAX_HOST_CONNECTIONS, ffi.cast("long", opts.maxHostConnections))
+	end
 	return setmetatable({
 		m = m,
 		transfers = {},
@@ -844,25 +855,6 @@ end
 ---@return curl.CurlBatch?, string?
 function curl.batch(opts)
 	return Batch.new(opts)
-end
-
-
---- Text which is another one when the file behind a URL has changed: its ETag, or else the time of its change.
---- It costs one small request, as only the first byte is asked for.
----@param url string
----@param timeout integer? # In seconds. 10 by default.
----@return string? fingerprint
----@return string? err
-function curl.fingerprint(url, timeout)
-	local batch = assert(curl.batch())
-	batch:add(url, { timeout = timeout or 10, headers = { Range = "bytes=0-0" } })
-	local result = assert(batch:runAll()[1])
-	batch:close()
-	if not result.ok then return nil, result.err end
-	if result.status and result.status >= 400 then return nil, "HTTP " .. result.status end
-	local headers = result.headers or {}
-	local found = headers.etag or headers["last-modified"]
-	return found, not found and "the server does not say when it changed" or nil
 end
 
 return curl

@@ -164,6 +164,52 @@ else
 	-- the call, and without that it would be a null one. curl falls back to pipe.
 	local platformArgs = isMac and " -DHAVE_PIPE2=0" or ""
 
+	-- For each connection, libcurl's mbedTLS backend reads the file with the root certificates again: 3 ms, which is a
+	-- third of what a connection costs. Here a thread keeps what it has read last.
+	local backendFile = "curl/lib/vtls/mbedtls.c"
+	local source = build:read(backendFile)
+	---@param old string
+	---@param new string
+	local function patch(old, new)
+		local first, last = source:find(old, 1, true)
+		if not first then fail("curl's mbedtls.c is another one than expected: " .. old) end
+		source = source:sub(1, first - 1) .. new .. source:sub(last + 1)
+	end
+	patch("static CURLcode mbed_load_cacert(struct Curl_cfilter *cf,", [[
+static __thread mbedtls_x509_crt kept_roots;
+static __thread char kept_file[1024];
+
+static int keep_roots(const char *file)
+{
+  int ret;
+  if(!strcmp(kept_file, file))
+    return 0;
+  if(kept_file[0])
+    return 1; /* Connections may still use the others. */
+  if(strlen(file) >= sizeof(kept_file))
+    return 1;
+  mbedtls_x509_crt_init(&kept_roots);
+  ret = mbedtls_x509_crt_parse_file(&kept_roots, file);
+  if(ret < 0) {
+    mbedtls_x509_crt_free(&kept_roots);
+    return 1; /* It is read again, for its error. */
+  }
+  strcpy(kept_file, file);
+  return 0;
+}
+
+static CURLcode mbed_load_cacert(struct Curl_cfilter *cf,]])
+	patch("  mbedtls_x509_crt cacert;", "  mbedtls_x509_crt cacert;\n  bool uses_kept_roots;")
+	patch("  mbedtls_x509_crt_init(&backend->cacert);\n", [[
+  mbedtls_x509_crt_init(&backend->cacert);
+  backend->uses_kept_roots = verifypeer && ssl_cafile && !ssl_capath &&
+                             !keep_roots(ssl_cafile);
+]])
+	patch("if(ssl_cafile && verifypeer) {", "if(ssl_cafile && verifypeer && !backend->uses_kept_roots) {")
+	patch("mbedtls_ssl_conf_ca_chain(&backend->config, &backend->cacert,",
+		"mbedtls_ssl_conf_ca_chain(&backend->config,\n    backend->uses_kept_roots ? &kept_roots : &backend->cacert,")
+	build:write(backendFile, source)
+
 	---@format disable-next
 	build:sh('cmake -S "' .. srcDir .. '" -B "' .. buildDir .. '" -GNinja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-g0 -DBUILD_SHARED_LIBS=ON -DBUILD_CURL_EXE=OFF -DENABLE_CURL_MANUAL=OFF -DBUILD_LIBCURL_DOCS=OFF' .. tlsArgs .. ' -DCURL_USE_LIBSSH2=' .. hostDeps .. ' -DCURL_USE_PKGCONFIG=' .. hostDeps .. ' -DCURL_USE_LIBPSL=OFF -DCURL_ZSTD=OFF -DCURL_BROTLI=OFF -DCURL_ZLIB=OFF -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF -DCURL_DISABLE_LDAP=ON -DCURL_DISABLE_FTP=ON -DCURL_DISABLE_FILE=ON -DCURL_DISABLE_TELNET=ON -DCURL_DISABLE_TFTP=ON -DCURL_DISABLE_SMTP=ON -DCURL_DISABLE_POP3=ON -DCURL_DISABLE_IMAP=ON -DCURL_DISABLE_GOPHER=ON -DCURL_DISABLE_MQTT=ON -DCURL_DISABLE_RTSP=ON -DCURL_DISABLE_DICT=ON -DCURL_DISABLE_COOKIES=ON' .. caArgs .. platformArgs)
 	build:sh('cmake --build "' .. buildDir .. '" --parallel')

@@ -430,13 +430,26 @@ test.it("batch survives more transfers than LuaJIT has callback slots", function
 	batch:close()
 end)
 
-test.it("a fingerprint stays the same as long as the file does", function()
-	local url = "https://github.com/lde-org/luajit/releases/download/latest/libluajit-linux-x86-64-gnu.tar.gz"
-	local one, err = curl.fingerprint(url)
-	test.truthy(one, err)
-	test.equal(curl.fingerprint(url), one)
-	test.notEqual(curl.fingerprint((url:gsub("x86%-64", "aarch64"))), one)
-	local none, missing = curl.fingerprint(url .. ".none")
-	test.equal(none, nil)
-	test.truthy(missing:find("404"))
+test.it("a certificate is checked for each connection, also after a good one", function()
+	local function get(url)
+		local batch = assert(curl.batch())
+		batch:add(url)
+		local result = assert(batch:runAll()[1])
+		batch:close()
+		return result
+	end
+	test.truthy(get("https://example.com").ok)
+	for _, host in ipairs({ "expired", "wrong.host", "self-signed", "untrusted-root" }) do
+		local result = get("https://" .. host .. ".badssl.com/")
+		test.falsy(result.ok, host)
+		test.equal(result.code, 60, host .. ": " .. tostring(result.err))
+	end
+	test.truthy(get("https://www.wikipedia.org").ok)
+end)
+
+test.it("more transfers than connections all arrive", function()
+	local batch = assert(curl.batch({ maxHostConnections = 2 }))
+	for _ = 1, 8 do batch:add("https://example.com") end
+	for _, result in ipairs(batch:runAll()) do test.equal(result.status, 200) end
+	batch:close()
 end)
