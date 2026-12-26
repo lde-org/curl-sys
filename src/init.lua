@@ -77,8 +77,17 @@ local OPT = {
 	CAPATH           = 10097,
 	CAINFO_BLOB      = 40309,
 	NOPROGRESS       = 43,
-	XFERINFOFUNCTION = 20219
+	XFERINFOFUNCTION = 20219,
+	XFERINFODATA     = 10057,
+	HEADERFUNCTION   = 20079,
+	HEADERDATA       = 10029,
+	SSLVERSION       = 32,
+	TIMEOUT_MS       = 155,
+	POSTFIELDSIZE    = 30120
 }
+
+-- What `tls` is for libcurl: the lowest version, and the highest above it.
+local TLS_VERSIONS = { ["1.2"] = 6 + 6 * 65536, ["1.3"] = 7 }
 
 -- The CA source is chosen here, at runtime, and never left to libcurl's compiled-in default.
 -- CMake only auto-detects a bundle when it does not think it is cross-compiling; a cross build it
@@ -207,7 +216,8 @@ local INFO      = {
 	RESPONSE_CODE = 0x200002,
 	TOTAL_TIME    = 0x300003,
 	CONTENT_TYPE  = 0x100012,
-	EFFECTIVE_URL = 0x100001
+	EFFECTIVE_URL = 0x100001,
+	SIZE_DOWNLOAD = 0x600008
 }
 
 --- @alias curl.CurlProgressCallback fun(dltotal: number, dlnow: number, ultotal: number, ulnow: number): boolean|number|nil
@@ -238,6 +248,7 @@ local statusOut = ffi.new("long[1]")
 local timeOut   = ffi.new("double[1]")
 local ctOut     = ffi.new("char*[1]")
 local urlOut    = ffi.new("char*[1]")
+local sizeOut   = ffi.new("curl_off_t[1]")
 
 -- persistent write buffer and callback
 local buf       = buffer.new()
@@ -270,6 +281,13 @@ assert(handle ~= nil, "curl_easy_init failed")
 local function setlong(opt, val)
 	lib.curl_easy_setopt(handle, opt, ffi.cast("long", val))
 end
+
+-- libcurl calls back into Lua from in here. LuaJIT cannot take that from compiled code ("bad callback"
+-- ends the process), so all calls which may do that stay in the interpreter however hot their callers are.
+local function performEasy()
+	return lib.curl_easy_perform(handle)
+end
+jit.off(performEasy)
 
 --- Perform an HTTP request.
 --- @param opts curl.CurlOptions
@@ -309,6 +327,8 @@ local function request(opts)
 	-- method / body
 	local method = opts.method and opts.method:upper()
 	if opts.body then
+		-- With its size, or it would end at the first zero byte.
+		lib.curl_easy_setopt(handle, OPT.POSTFIELDSIZE, ffi.cast("curl_off_t", #opts.body))
 		lib.curl_easy_setopt(handle, OPT.POSTFIELDS, opts.body)
 		if method and method ~= "POST" then
 			lib.curl_easy_setopt(handle, OPT.CUSTOMREQUEST, method)
@@ -317,7 +337,7 @@ local function request(opts)
 		lib.curl_easy_setopt(handle, OPT.CUSTOMREQUEST, method)
 	end
 
-	local code = lib.curl_easy_perform(handle)
+	local code = performEasy()
 	activeProgress = nil
 	if code ~= 0 then
 		if slist then lib.curl_slist_free_all(slist) end
@@ -398,7 +418,7 @@ function curl.download(url, path, opts)
 		lib.curl_easy_setopt(handle, OPT.XFERINFOFUNCTION, progressCb)
 	end
 
-	local code = lib.curl_easy_perform(handle)
+	local code = performEasy()
 	activeProgress = nil
 	ffi.C.fclose(f)
 
@@ -466,7 +486,8 @@ local function setupTransferEasy(easy, state, o)
 	setLong(easy, OPT.SSL_VERIFYPEER, (o.verifySsl == false) and 0 or 1)
 	setLong(easy, OPT.SSL_VERIFYHOST, (o.verifySsl == false) and 0 or 2)
 	applyCa(easy)
-	if o.timeout then setLong(easy, OPT.TIMEOUT, o.timeout) end
+	if o.timeout then setLong(easy, OPT.TIMEOUT_MS, math.ceil(o.timeout * 1000)) end
+	if o.tls then setLong(easy, OPT.SSLVERSION, assert(TLS_VERSIONS[o.tls], "curl-sys: tls is \"1.2\" or \"1.3\"")) end
 	if o.useragent then lib.curl_easy_setopt(easy, OPT.USERAGENT, o.useragent) end
 	if o.username then lib.curl_easy_setopt(easy, OPT.USERNAME, o.username) end
 	if o.password then lib.curl_easy_setopt(easy, OPT.PASSWORD, o.password) end
@@ -483,6 +504,7 @@ local function setupTransferEasy(easy, state, o)
 
 	local method = o.method and o.method:upper()
 	if o.body then
+		lib.curl_easy_setopt(easy, OPT.POSTFIELDSIZE, ffi.cast("curl_off_t", #o.body))
 		lib.curl_easy_setopt(easy, OPT.POSTFIELDS, o.body)
 		if method and method ~= "POST" then
 			lib.curl_easy_setopt(easy, OPT.CUSTOMREQUEST, method)
@@ -504,6 +526,7 @@ end
 ---@field password string?
 ---@field verifySsl boolean?
 ---@field followRedirects boolean?
+---@field tls ("1.2"|"1.3")? # The one TLS version to use, instead of the newest both sides have
 ---@field progress curl.CurlProgressCallback?
 
 ---@alias curl.BatchProgressCallback fun(done: integer, total: integer): boolean|number|nil
@@ -518,8 +541,9 @@ end
 ---@field file ffi.ptr<FILE>?
 ---@field slist ffi.ptr<curl_slist>?
 ---@field buf string.buffer?
----@field writeCb curl_write_callback?
----@field progressCb curl_xferinfo_callback?
+---@field id number? # What the C callbacks know it by
+---@field headers table<string, string> # Of the last answer so far, by name in lower case
+---@field httpStatus number # Of the last answer so far. 0 before there is one
 ---@field statusOut ffi.array<ffi.long, 1>
 ---@field timeOut ffi.array<ffi.double, 1>
 ---@field ctOut ffi.array<ffi.ptr<ffi.char>, 1>
@@ -530,8 +554,11 @@ end
 ---@field ok boolean
 ---@field status? number
 ---@field body string?
+---@field headers? table<string, string> # By name in lower case. Several of one name are joined with ", "
+---@field size? number # Bytes of the body, also of a download
 ---@field totalTime? number
 ---@field err string?
+---@field code? number # libcurl's CURLcode, when it failed there
 ---@field path string?
 ---@field contentType string?
 ---@field effectiveUrl string?
@@ -559,20 +586,66 @@ function Batch.new(opts)
 	}, Batch)
 end
 
---- Frees a transfer's callbacks once its handle is gone. LuaJIT has room for only so many C
---- callbacks at once and never takes one back on its own, so a batch that kept them ran out after
---- some hundreds of transfers and every later `add` failed with "too many callbacks".
----@param state curl.TransferState
-local function freeCallbacks(state)
-	if state.writeCb then
-		state.writeCb:free()
-		state.writeCb = nil
-	end
-	if state.progressCb then
-		state.progressCb:free()
-		state.progressCb = nil
-	end
+-- One callback of each kind serves every transfer, which it finds by a number: LuaJIT has room for only
+-- so many C callbacks, so a batch with its own for each transfer ran out of them.
+---@type table<number, curl.TransferState>
+local running = {}
+local lastId = 0
+
+---@param id ffi.cdata*
+local function transferOf(id)
+	return assert(running[assert(tonumber(ffi.cast("intptr_t", id)))])
 end
+
+local batchWrite, batchHeader, batchProgress
+
+local function makeCallbacks()
+	batchWrite = ffi.cast("curl_write_callback", function(ptr, size, nmemb, id)
+		local len = size * nmemb
+		assert(transferOf(id).buf):putcdata(ptr, len)
+		return len
+	end)
+
+	batchHeader = ffi.cast("curl_write_callback", function(ptr, size, nmemb, id)
+		local len = size * nmemb
+		local state = transferOf(id)
+		local line = ffi.string(ptr, len):gsub("[\r\n]+$", "")
+		local status = line:match("^HTTP/[%d%.]+%s+(%d+)")
+		if status then
+			-- A redirect was answered before, and its headers are not of this one.
+			state.httpStatus, state.headers = assert(tonumber(status)), {}
+		else
+			local name, value = line:match("^([^:%s]+):%s*(.-)%s*$")
+			if name then
+				name = name:lower()
+				local before = state.headers[name]
+				state.headers[name] = before and before .. ", " .. value or value
+			end
+		end
+		return len
+	end)
+
+	batchProgress = ffi.cast("curl_xferinfo_callback", function(id, dltotal, dlnow, ultotal, ulnow)
+		local progress = transferOf(id).opts.progress
+		if progress and progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
+			assert(tonumber(ultotal)), assert(tonumber(ulnow))) then
+			return 1
+		end
+		return 0
+	end)
+end
+
+--- Closes what a transfer has open, when libcurl is done with it.
+---@param state curl.TransferState
+---@param easy ffi.ptr<CURL>?
+local function freeTransfer(state, easy)
+	if state.file then ffi.C.fclose(state.file) end
+	if state.slist then lib.curl_slist_free_all(state.slist) end
+	if easy then lib.curl_easy_cleanup(easy) end
+	if state.id then running[state.id] = nil end
+	state.file, state.slist, state.easy, state.id = nil, nil, nil, nil
+end
+jit.off(freeTransfer)
 
 --- Queue a transfer. Returns the 1-based index in add order (used to index `results()`).
 ---@param url string
@@ -581,69 +654,58 @@ end
 function Batch:add(url, opts)
 	opts = opts or {}
 	opts.url = opts.url or url
+	if not batchWrite then makeCallbacks() end
 
 	---@type curl.TransferState
-	local state = { url = url, opts = opts, statusOut = ffi.new("long[1]"),
+	local state = { url = url, opts = opts, headers = {}, httpStatus = 0, statusOut = ffi.new("long[1]"),
 		timeOut = ffi.new("double[1]"), ctOut = ffi.new("char*[1]"), urlOut = ffi.new("char*[1]") }
+	self.order[#self.order + 1] = state
 
-	local easy = lib.curl_easy_init()
-	if easy == nil then
-		state.result = { ok = false, err = "curl_easy_init failed" }
-		self.order[#self.order + 1] = state
+	--- What could not start is finished, and in its place in the order.
+	---@param err string
+	---@param easy ffi.ptr<CURL>?
+	local function fail(err, easy)
+		freeTransfer(state, easy)
+		state.result = { ok = false, err = err }
+		self.doneCount = self.doneCount + 1
 		return #self.order
 	end
 
+	local easy = lib.curl_easy_init()
+	if easy == nil then return fail("curl_easy_init failed") end
+
+	lastId = lastId + 1
+	state.id = lastId
+	running[lastId] = state
+	local id = ffi.cast("void *", lastId)
+
 	if opts.path then
 		local f = ffi.C.fopen(opts.path, "wb")
-		if f == nil then
-			lib.curl_easy_cleanup(easy)
-			state.result = { ok = false, err = "fopen failed: " .. opts.path }
-			self.order[#self.order + 1] = state
-			self.doneCount = self.doneCount + 1
-			return #self.order
-		end
+		if f == nil then return fail("fopen failed: " .. opts.path, easy) end
 		state.file = f
 		lib.curl_easy_setopt(easy, OPT.WRITEDATA, f)
 	else
 		state.buf = buffer.new()
-		state.writeCb = ffi.cast("curl_write_callback", function(ptr, size, nmemb, _)
-			local len = size * nmemb
-			assert(state.buf):putcdata(ptr, len)
-			return len
-		end)
-		lib.curl_easy_setopt(easy, OPT.WRITEFUNCTION, state.writeCb)
+		lib.curl_easy_setopt(easy, OPT.WRITEFUNCTION, batchWrite)
+		lib.curl_easy_setopt(easy, OPT.WRITEDATA, id)
 	end
 
+	lib.curl_easy_setopt(easy, OPT.HEADERFUNCTION, batchHeader)
+	lib.curl_easy_setopt(easy, OPT.HEADERDATA, id)
+
 	if opts.progress then
-		local progress = opts.progress
-		state.progressCb = ffi.cast("curl_xferinfo_callback", function(_, dltotal, dlnow, ultotal, ulnow)
-			if progress(assert(tonumber(dltotal)), assert(tonumber(dlnow)),
-				assert(tonumber(ultotal)), assert(tonumber(ulnow))) then
-				return 1
-			end
-			return 0
-		end)
 		setLong(easy, OPT.NOPROGRESS, 0)
-		lib.curl_easy_setopt(easy, OPT.XFERINFOFUNCTION, state.progressCb)
+		lib.curl_easy_setopt(easy, OPT.XFERINFOFUNCTION, batchProgress)
+		lib.curl_easy_setopt(easy, OPT.XFERINFODATA, id)
 	end
 
 	setupTransferEasy(easy, state, opts)
 
 	local code = lib.curl_multi_add_handle(self.m, easy)
-	if code ~= 0 then
-		if state.file then ffi.C.fclose(state.file) end
-		if state.slist then lib.curl_slist_free_all(state.slist) end
-		lib.curl_easy_cleanup(easy)
-		freeCallbacks(state)
-		state.result = { ok = false, err = "curl_multi_add_handle failed: " .. tostring(tonumber(code)) }
-		self.order[#self.order + 1] = state
-		self.doneCount = self.doneCount + 1
-		return #self.order
-	end
+	if code ~= 0 then return fail("curl_multi_add_handle failed: " .. tostring(tonumber(code)), easy) end
 
 	state.easy = easy
 	self.transfers[easyKey(easy)] = state
-	self.order[#self.order + 1] = state
 	return #self.order
 end
 
@@ -651,18 +713,25 @@ end
 ---@param easy ffi.ptr<CURL>
 ---@param state curl.TransferState
 local function cleanupTransfer(self, easy, state)
-	if state.file then ffi.C.fclose(state.file) end
-	if state.slist then lib.curl_slist_free_all(state.slist) end
+	self.transfers[easyKey(easy)] = nil
 	lib.curl_multi_remove_handle(self.m, easy)
-	lib.curl_easy_cleanup(easy)
-	freeCallbacks(state)
+	freeTransfer(state, easy)
 end
+-- See performEasy: a transfer which is taken out before its end reports its progress once more.
+jit.off(cleanupTransfer)
+
+---@param m ffi.ptr<CURLM>
+---@param count ffi.array<ffi.int, 1>
+local function performMulti(m, count)
+	return lib.curl_multi_perform(m, count)
+end
+jit.off(performMulti)
 
 --- Pump the multi handle and collect finished transfers.
 ---@return integer number of transfers still running
 function Batch:pump()
-	local running = ffi.new("int[1]")
-	local code = lib.curl_multi_perform(self.m, running)
+	local stillRunning = ffi.new("int[1]")
+	local code = performMulti(self.m, stillRunning)
 	if code ~= 0 then
 		error("curl_multi_perform failed: " .. ffi.string(lib.curl_multi_strerror(code)))
 	end
@@ -678,33 +747,34 @@ function Batch:pump()
 				local easy = state.easy
 				local code2 = tonumber(msg.data.result)
 				if code2 ~= 0 then
-					state.result = { ok = false, err = ffi.string(lib.curl_easy_strerror(assert(tonumber(code2)))) }
-				elseif state.file then
-					state.result = { ok = true, path = state.opts.path }
+					state.result = { ok = false, code = code2, err = ffi.string(lib.curl_easy_strerror(assert(tonumber(code2)))) }
 				else
 					lib.curl_easy_getinfo(easy, INFO.RESPONSE_CODE, state.statusOut)
 					lib.curl_easy_getinfo(easy, INFO.TOTAL_TIME, state.timeOut)
 					lib.curl_easy_getinfo(easy, INFO.CONTENT_TYPE, state.ctOut)
 					lib.curl_easy_getinfo(easy, INFO.EFFECTIVE_URL, state.urlOut)
+					lib.curl_easy_getinfo(easy, INFO.SIZE_DOWNLOAD, sizeOut)
 					state.result = {
 						ok           = true,
+						size         = tonumber(sizeOut[0]),
 						status       = tonumber(state.statusOut[0]),
 						body         = state.buf and state.buf:tostring(),
+						path         = state.opts.path,
+						headers      = state.headers,
 						totalTime    = tonumber(state.timeOut[0]),
 						contentType  = state.ctOut[0] ~= nil and ffi.string(state.ctOut[0]) or nil,
 						effectiveUrl = state.urlOut[0] ~= nil and ffi.string(state.urlOut[0]) or nil,
 					}
 				end
-				self.transfers[easyKey(easy)] = nil
+				cleanupTransfer(self, easy, state)
 				self.doneCount = self.doneCount + 1
 				local progress = self.opts.progress
 				if progress then progress(self.doneCount, #self.order) end
-				cleanupTransfer(self, easy, state)
 			end
 		end
 	end
 
-	return assert(tonumber(running[0]))
+	return assert(tonumber(stillRunning[0]))
 end
 
 --- Block until a transfer makes progress or `ms` elapses.
@@ -734,10 +804,30 @@ function Batch:results()
 	return out
 end
 
+--- Ends one transfer. The others go on.
+---@param index integer # What `add` returned
+function Batch:cancel(index)
+	local state = self.order[index]
+	if not state or not state.easy then return end
+	cleanupTransfer(self, state.easy, state)
+	state.result = { ok = false, err = "cancelled" }
+	self.doneCount = self.doneCount + 1
+end
+
+--- The result of a transfer once it is there, and forgets it: for a batch which goes on for long.
+---@param index integer # What `add` returned
+---@return curl.BatchResult?
+function Batch:take(index)
+	local state = self.order[index]
+	local result = state and state.result
+	if result then self.order[index] = { url = state.url, opts = {}, headers = {}, httpStatus = 0, result = { ok = false, err = "already taken" } } end
+	return result
+end
+
 --- Free the multi handle and any transfers still attached.
 ---@return nil
 function Batch:close()
-	for key, state in pairs(self.transfers) do
+	for _, state in pairs(self.transfers) do
 		cleanupTransfer(self, state.easy, state)
 	end
 	self.transfers = {}

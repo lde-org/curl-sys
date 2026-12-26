@@ -375,3 +375,49 @@ test.it("batch results before completion report unfinished transfers", function(
 	test.equal(first.ok, false)
 	test.equal(first.err, "transfer not finished")
 end)
+
+test.it("batch has the headers and the status of a download", function()
+	local path = os.tmpname()
+	local batch = curl.batch()
+	batch:add("https://lde.sh", { path = path })
+	local result = batch:runAll()[1]
+	batch:close()
+	os.remove(path)
+	test.equal(result.status, 200)
+	test.truthy(result.headers["content-type"]:find("text/html", 1, true))
+end)
+
+test.it("sends a body with zero bytes", function()
+	local opts = { headers = { ["Content-Type"] = "application/octet-stream" } }
+	local single = assert(curl.post("https://httpbin.org/post", "a\0b", opts))
+	test.truthy(single.body:find('"Content-Length": "3"', 1, true))
+
+	local batch = curl.batch()
+	batch:add("https://httpbin.org/post", { method = "POST", body = "a\0b", headers = opts.headers })
+	test.truthy(batch:runAll()[1].body:find('"Content-Length": "3"', 1, true))
+	batch:close()
+end)
+
+test.it("batch cancels one transfer and goes on with the others", function()
+	local batch = curl.batch()
+	local cancelled = batch:add("https://httpbin.org/delay/5")
+	local other = batch:add("https://lde.sh")
+	batch:pump()
+	batch:cancel(cancelled)
+	local results = batch:runAll()
+	test.equal(results[cancelled].err, "cancelled")
+	test.equal(results[other].status, 200)
+	test.equal(batch.doneCount, 2)
+	batch:close()
+end)
+
+test.it("batch survives more transfers than LuaJIT has callback slots", function()
+	local batch = curl.batch()
+	for _ = 1, 5000 do
+		local index = batch:add("nosuch://x", { progress = function() end })
+		while batch:pump() > 0 do end
+		local result = batch:take(index)
+		test.equal(result.err, "Unsupported protocol")
+	end
+	batch:close()
+end)
