@@ -103,8 +103,12 @@ local function buildOpenssl()
 			fail("no OpenSSL Android target for architecture '" .. tostring(arch) .. "'")
 		end
 
-		local ndk = os.getenv("LDE_ANDROID_NDK") or os.getenv("ANDROID_NDK_HOME")
-			or os.getenv("ANDROID_NDK_ROOT")
+		local ndk = nil
+		if build.env then
+			ndk = build:env("LDE_ANDROID_NDK") or build:env("ANDROID_NDK_HOME") or build:env("ANDROID_NDK_ROOT")
+		else -- lde up to 0.11
+			ndk = os.getenv("LDE_ANDROID_NDK") or os.getenv("ANDROID_NDK_HOME") or os.getenv("ANDROID_NDK_ROOT")
+		end
 		local ndkEnv = (ndk and ndk ~= "") and ('ANDROID_NDK_ROOT="' .. ndk .. '" ') or ""
 		configure = ndkEnv .. 'cd "' .. opensslSrc .. '" && ./Configure android-' .. ndkArch
 			.. " " .. configureArgs
@@ -231,12 +235,7 @@ static CURLcode mbed_load_cacert(struct Curl_cfilter *cf,]])
 		build:move(libName .. '.stripped', libName)
 	end
 
-	local cacertLua = build.outDir .. "/cacert.lua"
-	if not io.open(cacertLua, "rb") then
-		local tmp = build.outDir .. "/cacert.pem"
-		build:sh('curl -sSL https://curl.se/ca/cacert.pem -o "' .. tmp .. '"')
-		local pem = build:read("cacert.pem")
-		build:write("cacert.lua", "return [=[\n" .. pem .. "]=]\n")
-		build:delete("cacert.pem")
+	if not build:exists("cacert.lua") then
+		build:write("cacert.lua", "return [=[\n" .. build:fetch("https://curl.se/ca/cacert.pem") .. "]=]\n")
 	end
 end
