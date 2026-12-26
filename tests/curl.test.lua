@@ -429,3 +429,14 @@ test.it("batch survives more transfers than LuaJIT has callback slots", function
 	end
 	batch:close()
 end)
+
+test.it("a fingerprint stays the same as long as the file does", function()
+	local url = "https://github.com/lde-org/luajit/releases/download/latest/libluajit-linux-x86-64-gnu.tar.gz"
+	local one, err = curl.fingerprint(url)
+	test.truthy(one, err)
+	test.equal(curl.fingerprint(url), one)
+	test.notEqual(curl.fingerprint((url:gsub("x86%-64", "aarch64"))), one)
+	local none, missing = curl.fingerprint(url .. ".none")
+	test.equal(none, nil)
+	test.truthy(missing:find("404"))
+end)

@@ -847,4 +847,22 @@ function curl.batch(opts)
 end
 
 
+--- Text which is another one when the file behind a URL has changed: its ETag, or else the time of its change.
+--- It costs one small request, as only the first byte is asked for.
+---@param url string
+---@param timeout integer? # In seconds. 10 by default.
+---@return string? fingerprint
+---@return string? err
+function curl.fingerprint(url, timeout)
+	local batch = assert(curl.batch())
+	batch:add(url, { timeout = timeout or 10, headers = { Range = "bytes=0-0" } })
+	local result = assert(batch:runAll()[1])
+	batch:close()
+	if not result.ok then return nil, result.err end
+	if result.status and result.status >= 400 then return nil, "HTTP " .. result.status end
+	local headers = result.headers or {}
+	local found = headers.etag or headers["last-modified"]
+	return found, not found and "the server does not say when it changed" or nil
+end
+
 return curl
