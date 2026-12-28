@@ -23,7 +23,7 @@ local PARALLEL = jit.os == "Windows" and " --parallel %NUMBER_OF_PROCESSORS%" or
 
 local isWindows = jit.os == "Windows"
 local isMac = jit.os == "OSX"
-local libName = isWindows and "curl.dll" or (isMac and "libcurl.dylib" or "libcurl.so")
+local libName = isWindows and "libcurl.dll" or (isMac and "libcurl.dylib" or "libcurl.so")
 
 local OPENSSL_VERSION = "3.5.9"
 
