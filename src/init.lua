@@ -77,6 +77,7 @@ local OPT = {
 	CAPATH           = 10097,
 	CAINFO_BLOB      = 40309,
 	NOPROGRESS       = 43,
+	NOBODY           = 44,
 	XFERINFOFUNCTION = 20219,
 	XFERINFODATA     = 10057,
 	HEADERFUNCTION   = 20079,
@@ -334,6 +335,9 @@ local function request(opts)
 		if method and method ~= "POST" then
 			lib.curl_easy_setopt(handle, OPT.CUSTOMREQUEST, method)
 		end
+	elseif method == "HEAD" then
+		-- Only its name would leave curl waiting for a body.
+		setlong(OPT.NOBODY, 1)
 	elseif method and method ~= "GET" then
 		lib.curl_easy_setopt(handle, OPT.CUSTOMREQUEST, method)
 	end
@@ -519,6 +523,8 @@ local function setupTransferEasy(easy, state, o)
 		if method and method ~= "POST" then
 			lib.curl_easy_setopt(easy, OPT.CUSTOMREQUEST, method)
 		end
+	elseif method == "HEAD" then
+		setLong(easy, OPT.NOBODY, 1)
 	elseif method and method ~= "GET" then
 		lib.curl_easy_setopt(easy, OPT.CUSTOMREQUEST, method)
 	end
